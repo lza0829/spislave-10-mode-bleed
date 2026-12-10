@@ -1,5 +1,7 @@
 // SPI 从设备（系统时钟域）：片选采样 → 移位装帧 → 寄存器读写
 // CPOL/CPHA 决定采样边与更新边；身份寄存器只读
+// 本档选择/停靠：未选中或切档脉冲期间强制空闲，寄存器格原样保持，且必须等片选释放后重新置位才可开新帧，
+// 防止切档时把半截节拍灌进邻档寄存器册。
 module spi_slave #(
     parameter CPOL = 0,
     parameter CPHA = 0,
@@ -7,6 +9,8 @@ module spi_slave #(
 ) (
     input  wire       clk,
     input  wire       rst_n,
+    input  wire       sel,    // 本档被选中
+    input  wire       park,   // 强制空闲（切档脉冲或未选中）
     input  wire       cs_n,
     input  wire       sclk,
     input  wire       mosi,
@@ -34,13 +38,15 @@ module spi_slave #(
     reg [6:0] addr;
     reg       sclk_q;
     reg       cs_q;
+    reg       armed;
 
     wire sclk_rise = (sclk == 1'b1) && (sclk_q == 1'b0);
     wire sclk_fall = (sclk == 1'b0) && (sclk_q == 1'b1);
     wire sample_edge = ((CPOL == 0 && CPHA == 0) || (CPOL == 1 && CPHA == 1)) ? sclk_rise : sclk_fall;
     wire update_edge = ((CPOL == 0 && CPHA == 0) || (CPOL == 1 && CPHA == 1)) ? sclk_fall : sclk_rise;
-    wire cs_fall = (cs_n == 1'b0) && (cs_q == 1'b1);
-    wire cs_rise = (cs_n == 1'b1) && (cs_q == 1'b0);
+    wire cs_eff = cs_n | ~sel;
+    wire cs_fall = (cs_eff == 1'b0) && (cs_q == 1'b1);
+    wire cs_rise = (cs_eff == 1'b1) && (cs_q == 1'b0);
     wire [7:0] sample_byte = {sh_in[6:0], mosi};
     wire [2:0] addr_idx = sample_byte[2:0];
     wire [2:0] write_idx = addr[2:0];
@@ -64,6 +70,7 @@ module spi_slave #(
             addr <= 7'd0;
             sclk_q <= CPOL[0];
             cs_q <= 1'b1;
+            armed <= 1'b1;
             miso <= 1'b0;
             busy <= 1'b0;
             regs[0] <= 8'hA5;
@@ -76,68 +83,89 @@ module spi_slave #(
             regs[7] <= 8'h31;
         end else begin
             sclk_q <= sclk;
-            cs_q <= cs_n;
+            cs_q <= cs_eff;
 
-            if (cs_rise) begin
-                if (state != ST_IDLE)
-                    regs[5] <= regs[5] | 8'h01;
+            if (park) begin
+                // 停靠：只清装帧状态与忙灯，寄存器册一格不动；重新武装需等片选释放
                 state <= ST_IDLE;
                 bit_cnt <= 3'd0;
+                sh_in <= 8'h00;
+                sh_out <= 8'h00;
+                is_write <= 1'b0;
                 busy <= 1'b0;
                 miso <= 1'b0;
-                regs[1] <= 8'h00;
-            end else if (cs_n == 1'b0) begin
-                busy <= 1'b1;
-                regs[1] <= 8'h01;
+                armed <= 1'b0;
+            end else begin
+                if (cs_eff == 1'b1)
+                    armed <= 1'b1;
 
-                if (cs_fall) begin
-                    state <= ST_CMD;
+                if (cs_rise) begin
+                    if (state != ST_IDLE)
+                        regs[5] <= regs[5] | 8'h01;
+                    state <= ST_IDLE;
                     bit_cnt <= 3'd0;
-                    sh_in <= 8'h00;
-                    sh_out <= 8'hFF;
-                    miso <= 1'b1;
-                end else begin
-                    if (sample_edge) begin
-                        sh_in <= sample_byte;
-                        if (bit_cnt == 3'd7) begin
-                            if (state == ST_CMD) begin
-                                is_write <= sample_byte[7];
-                                addr <= sample_byte[6:0];
-                                state <= ST_DATA;
-                                bit_cnt <= 3'd0;
-                                if (sample_byte[7] == 1'b0) begin
-                                    if (sample_byte[6:0] < REG_N)
-                                        sh_out <= regs[addr_idx];
-                                    else
-                                        sh_out <= 8'h00;
-                                end else begin
-                                    sh_out <= 8'h00;
-                                end
-                            end else if (state == ST_DATA) begin
-                                if (is_write) begin
-                                    if (addr == 7'd0 || addr >= REG_N) begin
-                                        regs[5] <= regs[5] | 8'h02;
-                                    end else begin
-                                        regs[write_idx] <= sample_byte;
-                                        if (addr == 7'd3)
-                                            regs[6] <= sample_byte;
-                                    end
-                                end
-                                regs[4] <= regs[4] + 8'd1;
-                                state <= ST_IDLE;
-                                bit_cnt <= 3'd0;
-                            end
-                        end else begin
-                            bit_cnt <= bit_cnt + 3'd1;
-                        end
-                    end
-
-                    if (update_edge) begin
-                        if (state == ST_DATA && is_write == 1'b0) begin
-                            miso <= sh_out[7];
-                            sh_out <= {sh_out[6:0], 1'b0};
-                        end else if (state == ST_CMD) begin
+                    busy <= 1'b0;
+                    miso <= 1'b0;
+                    regs[1] <= 8'h00;
+                end else if (cs_eff == 1'b0) begin
+                    if (cs_fall) begin
+                        // 只有已武装且时钟处于本档空闲电平时才开新帧；切档后的半截片选一律不开帧
+                        if (armed && (sclk == CPOL[0])) begin
+                            state <= ST_CMD;
+                            bit_cnt <= 3'd0;
+                            sh_in <= 8'h00;
+                            sh_out <= 8'hFF;
                             miso <= 1'b1;
+                            busy <= 1'b1;
+                            armed <= 1'b0;
+                            regs[1] <= 8'h01;
+                        end
+                    end else if (state != ST_IDLE) begin
+                        busy <= 1'b1;
+                        regs[1] <= 8'h01;
+
+                        if (sample_edge) begin
+                            sh_in <= sample_byte;
+                            if (bit_cnt == 3'd7) begin
+                                if (state == ST_CMD) begin
+                                    is_write <= sample_byte[7];
+                                    addr <= sample_byte[6:0];
+                                    state <= ST_DATA;
+                                    bit_cnt <= 3'd0;
+                                    if (sample_byte[7] == 1'b0) begin
+                                        if (sample_byte[6:0] < REG_N)
+                                            sh_out <= regs[addr_idx];
+                                        else
+                                            sh_out <= 8'h00;
+                                    end else begin
+                                        sh_out <= 8'h00;
+                                    end
+                                end else if (state == ST_DATA) begin
+                                    if (is_write) begin
+                                        if (addr == 7'd0 || addr >= REG_N) begin
+                                            regs[5] <= regs[5] | 8'h02;
+                                        end else begin
+                                            regs[write_idx] <= sample_byte;
+                                            if (addr == 7'd3)
+                                                regs[6] <= sample_byte;
+                                        end
+                                    end
+                                    regs[4] <= regs[4] + 8'd1;
+                                    state <= ST_IDLE;
+                                    bit_cnt <= 3'd0;
+                                end
+                            end else begin
+                                bit_cnt <= bit_cnt + 3'd1;
+                            end
+                        end
+
+                        if (update_edge) begin
+                            if (state == ST_DATA && is_write == 1'b0) begin
+                                miso <= sh_out[7];
+                                sh_out <= {sh_out[6:0], 1'b0};
+                            end else if (state == ST_CMD) begin
+                                miso <= 1'b1;
+                            end
                         end
                     end
                 end

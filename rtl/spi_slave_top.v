@@ -29,30 +29,44 @@ module spi_slave_top (
     wire en2 = (mode_sel == 2'd2);
     wire en3 = (mode_sel == 2'd3);
 
+    reg [1:0] mode_q;
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n)
+            mode_q <= 2'd0;
+        else
+            mode_q <= mode_sel;
+    end
+    // 切档脉冲：新旧两档同时停靠一拍，清装帧并对新档重新武装（须片选释放后才可开新帧）
+    wire mode_chg = (mode_sel != mode_q);
+    wire park0 = ~en0 | mode_chg;
+    wire park1 = ~en1 | mode_chg;
+    wire park2 = ~en2 | mode_chg;
+    wire park3 = ~en3 | mode_chg;
+
     spi_slave #(.CPOL(0), .CPHA(0)) u0 (
-        .clk(clk), .rst_n(rst_n),
-        .cs_n(cs_n | ~en0), .sclk(sclk), .mosi(mosi),
+        .clk(clk), .rst_n(rst_n), .sel(en0), .park(park0),
+        .cs_n(cs_n), .sclk(sclk), .mosi(mosi),
         .miso(miso0), .busy(busy0),
         .reg_id(id0), .reg_status(st0), .reg_ctrl(ct0), .reg_data(da0),
         .reg_count(cn0), .reg_flags(fl0), .reg_shadow(sh0), .reg_ver(ve0)
     );
     spi_slave #(.CPOL(0), .CPHA(1)) u1 (
-        .clk(clk), .rst_n(rst_n),
-        .cs_n(cs_n | ~en1), .sclk(sclk), .mosi(mosi),
+        .clk(clk), .rst_n(rst_n), .sel(en1), .park(park1),
+        .cs_n(cs_n), .sclk(sclk), .mosi(mosi),
         .miso(miso1), .busy(busy1),
         .reg_id(id1), .reg_status(st1), .reg_ctrl(ct1), .reg_data(da1),
         .reg_count(cn1), .reg_flags(fl1), .reg_shadow(sh1), .reg_ver(ve1)
     );
     spi_slave #(.CPOL(1), .CPHA(0)) u2 (
-        .clk(clk), .rst_n(rst_n),
-        .cs_n(cs_n | ~en2), .sclk(sclk), .mosi(mosi),
+        .clk(clk), .rst_n(rst_n), .sel(en2), .park(park2),
+        .cs_n(cs_n), .sclk(sclk), .mosi(mosi),
         .miso(miso2), .busy(busy2),
         .reg_id(id2), .reg_status(st2), .reg_ctrl(ct2), .reg_data(da2),
         .reg_count(cn2), .reg_flags(fl2), .reg_shadow(sh2), .reg_ver(ve2)
     );
     spi_slave #(.CPOL(1), .CPHA(1)) u3 (
-        .clk(clk), .rst_n(rst_n),
-        .cs_n(cs_n | ~en3), .sclk(sclk), .mosi(mosi),
+        .clk(clk), .rst_n(rst_n), .sel(en3), .park(park3),
+        .cs_n(cs_n), .sclk(sclk), .mosi(mosi),
         .miso(miso3), .busy(busy3),
         .reg_id(id3), .reg_status(st3), .reg_ctrl(ct3), .reg_data(da3),
         .reg_count(cn3), .reg_flags(fl3), .reg_shadow(sh3), .reg_ver(ve3)

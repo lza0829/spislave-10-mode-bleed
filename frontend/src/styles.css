@@ -81,6 +81,7 @@ body {
 
 .chip.on { border-color: #6db89a; color: #b6ead4; }
 .chip.off { border-color: #8a4a4a; color: #f0b4b4; }
+.chip.mode-chip { border-color: var(--accent); color: #f6e3a6; }
 
 .nav-rail {
   display: flex;
@@ -211,6 +212,11 @@ th {
 }
 .badge.ok { background: #d8f0e4; color: var(--ok); }
 .badge.bad { background: #f6d6d6; color: var(--bad); }
+
+tr.row-active td { background: #e3f1ee; }
+tr.row-active td:first-child { box-shadow: inset 3px 0 0 var(--bar); }
+tr.row-red td { background: #fbe9e9; }
+tr.row-green td { background: #e4f4ea; }
 
 .kv {
   display: grid;

@@ -11,7 +11,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
 from .catalog import DRILLS, INSTANCES
-from .workspace import SpiWorkspace
+from .workspace import MODE_NAMES, SpiWorkspace
 
 ROOT = Path(
     os.environ.get("片从目录")
@@ -36,18 +36,30 @@ class DrillBody(BaseModel):
     编号: str = Field(min_length=1)
 
 
+class ModeBody(BaseModel):
+    档: int = Field(ge=0, le=3)
+
+
+class WalkBody(BaseModel):
+    方向: str = Field(pattern="^(正|反)$")
+
+
 def _gates(extra: dict[str, Any] | None = None) -> dict[str, Any]:
-    sim = (extra or {}).get("仿真") or ws._last_sim
-    synth = (extra or {}).get("综合") or ws._last_synth
+    extra = extra or {}
+    sim = extra.get("仿真") or ws._last_sim
+    synth = extra.get("综合") or ws._last_synth
     if sim is None:
         sim = {"通过": False, "失败条数": 1, "耗时毫秒": ws.stats.last_sim_ms}
     if synth is None:
         synth = {"通过": False, "锁存告警": 1, "耗时毫秒": ws.stats.last_synth_ms}
-    fail_n = int((extra or {}).get("未过条数", sim.get("失败条数") or 0))
-    faults = int((extra or {}).get("进程异常合计", ws.stats.process_faults))
+    fail_n = int(extra.get("未过条数", sim.get("失败条数") or 0))
+    faults = int(extra.get("进程异常合计", ws.stats.process_faults))
     sim_ms = float(sim.get("耗时毫秒") or 0)
     synth_ms = float(synth.get("耗时毫秒") or 0)
     latch = int(synth.get("锁存告警") or 0)
+    same_round = synth.get("综合轮次") == sim.get("轮次") if sim.get("轮次") is not None else False
+    mode_ok = bool(sim.get("档位一致")) and sim.get("当前档") == ws.current_mode
+    iso_ok = bool(sim.get("隔离")) and all(i.get("结果") == "PASS" for i in sim["隔离"])
     return {
         "进程异常": {"通过": faults == 0, "实际": faults, "上限": 0, "说明": "仿真/综合不得异常退出"},
         "仿真对拍": {
@@ -61,6 +73,18 @@ def _gates(extra: dict[str, Any] | None = None) -> dict[str, Any]:
             "实际": latch,
             "上限": 0,
             "说明": "综合不得推断锁存",
+        },
+        "同轮一致": {
+            "通过": bool(same_round),
+            "仿真轮次": sim.get("轮次"),
+            "综合轮次": synth.get("综合轮次"),
+            "说明": "摘要、墙面、时序档列与综合须同轮，不得拿邻档旧综合冒充",
+        },
+        "档位隔离": {
+            "通过": bool(mode_ok and iso_ok),
+            "当前档": ws.current_mode,
+            "当前档名": MODE_NAMES[ws.current_mode],
+            "说明": "片册厅当前档、墙面册值、节拍时序档列须同拍一致，串台即失败",
         },
         "仿真耗时": {
             "通过": sim_ms <= SIM_MS_LIMIT,
@@ -84,17 +108,12 @@ def health():
 
 @app.get("/api/status")
 def status():
+    view = ws.status_view()
     tools = ws.tool_status()
-    return {
-        "仿真次数": ws.stats.sim_count,
-        "综合次数": ws.stats.synth_count,
-        "试炼次数": ws.stats.drill_count,
-        "进程异常": ws.stats.process_faults,
-        "实例数": len(INSTANCES),
-        "仿真器就绪": tools["仿真器"],
-        "综合器就绪": tools["综合器"],
-        "说明": "片从观测台运行中。片册、线态、寄存墙与综合闸均可查看。",
-    }
+    view["仿真器就绪"] = tools["仿真器"]
+    view["综合器就绪"] = tools["综合器"]
+    view["说明"] = "片从观测台运行中。片册、线态、寄存墙、隔离红绿与综合闸均可查看。"
+    return view
 
 
 @app.get("/api/catalog")
@@ -117,11 +136,21 @@ def wave():
     return ws.wave_view()
 
 
+@app.get("/api/isolation")
+def isolation():
+    return ws.isolation_view()
+
+
+@app.post("/api/isolation/run")
+def isolation_run():
+    return ws.run_isolation()
+
+
 @app.post("/api/sim/run")
 def sim_run():
-    sim = ws.run_sim()
+    sim = ws.run_sim(ws.current_mode)
     gates = _gates({"仿真": sim})
-    return {"仿真": sim, "门槛": gates}
+    return {"仿真": sim, "门槛": gates, "当前档": ws.current_mode}
 
 
 @app.post("/api/synth/run")
@@ -131,6 +160,14 @@ def synth_run():
     return {"综合": synth, "门槛": gates}
 
 
+@app.post("/api/mode/switch")
+def mode_switch(body: ModeBody):
+    try:
+        return ws.switch_mode(body.档)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+
+
 @app.get("/api/limits")
 def limits():
     return {"门槛": _gates({}), "工具": ws.tool_status()}
@@ -138,7 +175,7 @@ def limits():
 
 @app.get("/api/drills")
 def drills():
-    return {"试炼": DRILLS}
+    return {"试炼": DRILLS, "痕迹": ws.drill_trace_view()}
 
 
 @app.post("/api/drill/run")
@@ -147,15 +184,13 @@ def drill_run(body: DrillBody):
         row = ws.run_drill(body.编号)
     except ValueError as e:
         raise HTTPException(400, str(e)) from e
-    gates = _gates({"未过条数": 0 if row["核对通过"] else 1})
-    return {"结果": row, "门槛": gates}
+    gates = _gates({"未过条数": 0 if row["核对通过"] else 1, "仿真": ws._last_sim})
+    return {"结果": row, "门槛": gates, "痕迹": ws.drill_trace_view()}
 
 
 @app.post("/api/drill/run-all")
 def drill_all():
     batch = ws.run_all_drills()
-    if ws._last_synth is None:
-        ws.run_synth()
     gates = _gates(
         {
             "未过条数": batch["未过条数"],
@@ -165,38 +200,34 @@ def drill_all():
         }
     )
     batch["门槛"] = gates
-    batch["整批通过"] = all(g["通过"] for g in gates.values())
+    batch["整批通过"] = all(g["通过"] for g in gates.values()) and int(batch["未过条数"]) == 0
+    batch["痕迹"] = ws.drill_trace_view()
     return batch
+
+
+@app.post("/api/round/begin")
+def round_begin():
+    return ws.round_begin()
+
+
+@app.post("/api/round/end")
+def round_end():
+    return ws.round_end()
 
 
 @app.get("/api/export/summary")
 def export_summary():
-    if ws._last_sim is None:
-        ws.run_sim()
-    if ws._last_synth is None:
-        ws.run_synth()
-    gates = _gates({})
-    sim = ws._last_sim or {}
-    synth = ws._last_synth or {}
-    lines = [
-        "片从 · 片况摘要",
-        f"时间：{time.strftime('%Y-%m-%d %H:%M:%S')}",
-        f"仿真：{'通过' if sim.get('通过') else '未过'} · 失败 {sim.get('失败条数')}",
-        f"末态身份：{sim.get('末态身份')} · 数据：{sim.get('末态数据')} · 标志：{sim.get('末态标志')}",
-        f"综合：{'通过' if synth.get('通过') else '未过'} · 锁存告警 {synth.get('锁存告警')}",
-        "门闩：",
-    ]
-    for name, g in gates.items():
-        lines.append(f"- {name}：{'过' if g['通过'] else '未过'} · {g['说明']}")
-    lines.append("实例：")
-    for inst in INSTANCES:
-        lines.append(
-            f"- 〔{inst['编号']}〕{inst['片名']} · {inst['时钟极性']}/{inst['采样相位']}"
-        )
-    text = "\n".join(lines)
-    return {
-        "标题": "片况摘要",
-        "正文": text,
-        "行": [{"内容": ln} for ln in lines],
-        "整包通过": all(g["通过"] for g in gates.values()),
-    }
+    return ws.export_summary()
+
+
+@app.post("/api/walk/run")
+def walk_run(body: WalkBody):
+    try:
+        return ws.run_walk(body.方向)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+
+
+@app.get("/api/walk")
+def walk():
+    return ws.walk_view()
